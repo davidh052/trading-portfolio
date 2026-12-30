@@ -1,8 +1,9 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, validator
+from pydantic import BaseModel, Field, validator
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
@@ -10,6 +11,7 @@ from app.database import get_db
 from app.models.stock_holding import StockHolding
 from app.models.transaction import Transaction, TransactionType
 from app.models.user import User
+from app.services.ledger import Account, LedgerError, Position, replay, to_cents
 from app.services.stock_service import stock_service
 
 router = APIRouter()
@@ -17,14 +19,18 @@ router = APIRouter()
 STOCK_TRANSACTION_TYPES = [TransactionType.BUY, TransactionType.SELL]
 CASH_TRANSACTION_TYPES = [TransactionType.DEPOSIT, TransactionType.WITHDRAWAL]
 
+# Digits match the NUMERIC columns, so the database never rounds what the user sent
+Money = Annotated[Decimal, Field(max_digits=15, decimal_places=2)]
+Shares = Annotated[Decimal, Field(max_digits=15, decimal_places=4)]
+
 
 # Pydantic schemas
 class TransactionCreate(BaseModel):
     transaction_type: TransactionType
     symbol: str | None = None
-    quantity: Decimal | None = None
-    total_amount: Decimal | None = None
-    fees: Decimal | None = Decimal("0.00")
+    quantity: Shares | None = None
+    total_amount: Money | None = None
+    fees: Money = Field(Decimal("0.00"), ge=0)
     notes: str | None = None
     transaction_date: datetime | None = None
 
@@ -72,6 +78,48 @@ class TransactionResponse(BaseModel):
         from_attributes = True
 
 
+def _lock_user(db: Session, user_id: int) -> User:
+    """
+    Lock the user's row until commit, so their trades run one at a time.
+
+    populate_existing() matters: the user was already loaded during authentication, and without
+    it SQLAlchemy would keep that older cash balance instead of the one read under the lock.
+    """
+    return db.query(User).filter(User.id == user_id).populate_existing().with_for_update().one()
+
+
+def _load_account(db: Session, user: User) -> Account:
+    holdings = db.query(StockHolding).filter(StockHolding.user_id == user.id).all()
+    return Account(
+        cash=user.cash_balance or Decimal("0.00"),
+        positions={h.symbol: Position(h.quantity, h.average_cost) for h in holdings},
+    )
+
+
+def _save_account(db: Session, user: User, account: Account) -> None:
+    """Make the stored balance and holdings match the account."""
+    user.cash_balance = account.cash
+    remaining = dict(account.positions)
+
+    for holding in db.query(StockHolding).filter(StockHolding.user_id == user.id).all():
+        position = remaining.pop(holding.symbol, None)
+        if position is None:
+            db.delete(holding)
+        else:
+            holding.quantity = position.quantity
+            holding.average_cost = position.average_cost
+
+    for symbol, position in remaining.items():
+        db.add(
+            StockHolding(
+                user_id=user.id,
+                symbol=symbol,
+                quantity=position.quantity,
+                average_cost=position.average_cost,
+            )
+        )
+
+
 @router.post("/", response_model=TransactionResponse, status_code=status.HTTP_201_CREATED)
 def create_transaction(
     transaction_data: TransactionCreate,
@@ -90,7 +138,12 @@ def create_transaction(
                 detail=f"Could not fetch current price for {transaction_data.symbol}",
             )
         price = Decimal(str(quote["price"]))
-        total_amount = price * transaction_data.quantity
+        # Round once here: cash and the transaction record must use the same number
+        total_amount = to_cents(price * transaction_data.quantity)
+        if transaction_data.transaction_type == TransactionType.BUY and total_amount <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Order is worth less than $0.01"
+            )
 
     # Create transaction
     new_transaction = Transaction(
@@ -105,86 +158,15 @@ def create_transaction(
         transaction_date=transaction_data.transaction_date or datetime.utcnow(),
     )
 
-    # Update user based on transaction type
-    if transaction_data.transaction_type == TransactionType.BUY:
-        # Deduct cash for purchase
-        total_cost = total_amount + transaction_data.fees
-        if current_user.cash_balance < total_cost:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient cash balance"
-            )
-        current_user.cash_balance -= total_cost
+    # Lock only after the price lookup, so a slow quote never holds the lock
+    user = _lock_user(db, current_user.id)
+    account = _load_account(db, user)
+    try:
+        account.apply(new_transaction)
+    except LedgerError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
 
-        # Update or create stock holding
-        holding = (
-            db.query(StockHolding)
-            .filter(
-                StockHolding.user_id == current_user.id,
-                StockHolding.symbol == transaction_data.symbol.upper(),
-            )
-            .first()
-        )
-
-        if holding:
-            # Update existing holding (calculate new average cost)
-            total_cost_basis = (holding.quantity * holding.average_cost) + total_amount
-            holding.quantity += transaction_data.quantity
-            holding.average_cost = total_cost_basis / holding.quantity
-        else:
-            # Create new holding
-            new_holding = StockHolding(
-                user_id=current_user.id,
-                symbol=transaction_data.symbol.upper(),
-                quantity=transaction_data.quantity,
-                average_cost=price,
-            )
-            db.add(new_holding)
-
-    elif transaction_data.transaction_type == TransactionType.SELL:
-        # Check if holding exists and has sufficient quantity
-        holding = (
-            db.query(StockHolding)
-            .filter(
-                StockHolding.user_id == current_user.id,
-                StockHolding.symbol == transaction_data.symbol.upper(),
-            )
-            .first()
-        )
-
-        if not holding:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"No holdings found for {transaction_data.symbol}",
-            )
-
-        if holding.quantity < transaction_data.quantity:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Insufficient shares. You have {holding.quantity}, trying to sell {transaction_data.quantity}",
-            )
-
-        # Add cash from sale
-        total_proceeds = total_amount - transaction_data.fees
-        current_user.cash_balance += total_proceeds
-
-        # Update holding
-        holding.quantity -= transaction_data.quantity
-        if holding.quantity == 0:
-            db.delete(holding)
-
-    elif transaction_data.transaction_type == TransactionType.DEPOSIT:
-        # Add cash to user
-        current_user.cash_balance += total_amount
-
-    elif transaction_data.transaction_type == TransactionType.WITHDRAWAL:
-        # Deduct cash from user
-        if current_user.cash_balance < total_amount:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Insufficient cash balance for withdrawal",
-            )
-        current_user.cash_balance -= total_amount
-
+    _save_account(db, user, account)
     db.add(new_transaction)
     db.commit()
     db.refresh(new_transaction)
@@ -230,7 +212,12 @@ def delete_transaction(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Delete a transaction (will recalculate user holdings)"""
+    """
+    Delete a transaction and rebuild cash and holdings from the ones that remain.
+
+    Rejected if a later transaction depended on it (e.g. deleting a buy whose shares were sold).
+    """
+    user = _lock_user(db, current_user.id)
     transaction = (
         db.query(Transaction)
         .filter(Transaction.id == transaction_id, Transaction.user_id == current_user.id)
@@ -240,69 +227,22 @@ def delete_transaction(
     if not transaction:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
 
-    # Reverse the transaction effects
-    if transaction.transaction_type == TransactionType.BUY:
-        # Refund cash
-        total_cost = transaction.total_amount + transaction.fees
-        current_user.cash_balance += total_cost
+    # Ordered by id, the order they executed in; transaction_date can be set by the client
+    others = (
+        db.query(Transaction)
+        .filter(Transaction.user_id == user.id, Transaction.id != transaction.id)
+        .order_by(Transaction.id)
+        .all()
+    )
+    try:
+        account = replay(others)
+    except LedgerError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Can't delete this transaction because later transactions depend on it",
+        ) from None
 
-        # Update holding
-        holding = (
-            db.query(StockHolding)
-            .filter(
-                StockHolding.user_id == current_user.id, StockHolding.symbol == transaction.symbol
-            )
-            .first()
-        )
-
-        if holding:
-            if holding.quantity <= transaction.quantity:
-                db.delete(holding)
-            else:
-                # Recalculate average cost
-                total_cost_basis = (
-                    holding.quantity * holding.average_cost
-                ) - transaction.total_amount
-                holding.quantity -= transaction.quantity
-                holding.average_cost = (
-                    total_cost_basis / holding.quantity if holding.quantity > 0 else Decimal("0.00")
-                )
-
-    elif transaction.transaction_type == TransactionType.SELL:
-        # Deduct cash
-        total_proceeds = transaction.total_amount - transaction.fees
-        current_user.cash_balance -= total_proceeds
-
-        # Restore holding
-        holding = (
-            db.query(StockHolding)
-            .filter(
-                StockHolding.user_id == current_user.id, StockHolding.symbol == transaction.symbol
-            )
-            .first()
-        )
-
-        if holding:
-            # Add shares back
-            total_cost_basis = holding.quantity * holding.average_cost
-            holding.quantity += transaction.quantity
-            holding.average_cost = total_cost_basis / holding.quantity
-        else:
-            # Recreate holding (Note: we don't know the original cost basis, so we use transaction price)
-            new_holding = StockHolding(
-                user_id=current_user.id,
-                symbol=transaction.symbol,
-                quantity=transaction.quantity,
-                average_cost=transaction.price,
-            )
-            db.add(new_holding)
-
-    elif transaction.transaction_type == TransactionType.DEPOSIT:
-        current_user.cash_balance -= transaction.total_amount
-
-    elif transaction.transaction_type == TransactionType.WITHDRAWAL:
-        current_user.cash_balance += transaction.total_amount
-
+    _save_account(db, user, account)
     db.delete(transaction)
     db.commit()
 
