@@ -2,20 +2,22 @@
 
 [![CI](https://github.com/davidh052/trading-portfolio/actions/workflows/ci.yml/badge.svg)](https://github.com/davidh052/trading-portfolio/actions/workflows/ci.yml)
 
-A full-stack real-time stock portfolio tracking application with analytics. Built with Python (FastAPI), React, and PostgreSQL.
+A full-stack paper-trading app: deposit simulated cash, buy and sell stocks at current market prices, and track gains and losses. Built with Python (FastAPI), React, and PostgreSQL.
 
 ## Features
 
 ### Core Features
 - User authentication and authorization (JWT)
-- Multiple portfolio management
-- Real-time stock price updates via WebSockets
-- Buy/Sell transactions with automatic portfolio updates
+- Current stock quotes, price history and company info, fetched on demand
+- Buy/Sell transactions priced by the server, with automatic portfolio updates
 - Portfolio performance analytics (total value, gains/losses, returns)
-- Transaction history with filtering
-- Stock search and watchlist
+- Transaction history
+- Stock search, and a watchlist with target prices
 
 ### Advanced Features (TODO)
+- Live streaming prices (the WebSocket endpoint accepts subscriptions but doesn't send prices yet)
+- Multiple portfolios per user
+- Database migrations (the schema is currently `database/schema.sql`)
 - Portfolio performance metrics (Sharpe ratio, beta, diversification score)
 - Historical portfolio value charts
 - Price alerts for watchlist stocks
@@ -26,11 +28,10 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
 
 **Backend:**
 - Python 3.10+
-- FastAPI (REST API + WebSockets)
+- FastAPI (REST API)
 - SQLAlchemy (ORM)
 - PostgreSQL (Database)
 - JWT authentication
-- Alembic (Database migrations)
 
 **Frontend:**
 - React 18
@@ -41,7 +42,7 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
 - Axios (HTTP client)
 
 **External APIs:**
-- Alpha Vantage / YFinn (Stock data)
+- Yahoo Finance via yfinance (stock data), with Alpha Vantage as an optional backup for quotes
 
 ## Project Structure
 
@@ -51,8 +52,7 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
 │   ├── app/
 │   │   ├── api/              # API route handlers
 │   │   ├── models/           # SQLAlchemy models
-│   │   ├── services/         # Business logic
-│   │   ├── utils/            # Utilities
+│   │   ├── services/         # Trading rules and market data
 │   │   └── database.py       # Database configuration
 │   ├── tests/                # Backend tests
 │   ├── main.py               # FastAPI app entry point
@@ -61,15 +61,14 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
 │   ├── src/
 │   │   ├── components/       # React components
 │   │   ├── pages/            # Page components
-│   │   ├── services/         # API services
-│   │   ├── hooks/            # Custom React hooks
-│   │   └── utils/            # Utilities
+│   │   ├── services/         # API client
+│   │   └── store/            # Auth state (Zustand)
 │   ├── public/               # Static files
 │   └── package.json          # Node dependencies
 ├── database/
 │   ├── schema.sql            # Database schema
 │   └── seed.sql              # Sample data
-├── docs/                     # Documentation
+├── infra/                    # Terraform for AWS
 └── docker-compose.yml        # Docker setup for PostgreSQL
 ```
 
@@ -79,7 +78,7 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
 - Python 3.10+
 - Node.js 18+
 - Docker (for PostgreSQL)
-- Stock API key (Alpha Vantage, YFinn)
+- Alpha Vantage API key (optional)
 
 ### Quick Start
 
@@ -94,6 +93,7 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
    python3 -m venv venv
    source venv/bin/activate
    pip install -r requirements.txt
+   test -f .env || echo "SECRET_KEY=$(openssl rand -hex 32)" > .env
    uvicorn main:app --reload
    ```
 
@@ -108,6 +108,7 @@ A full-stack real-time stock portfolio tracking application with analytics. Buil
    - Frontend: http://localhost:3000
    - Backend API: http://localhost:8000
    - API Docs: http://localhost:8000/docs
+   - Sample login (local only): `demo@example.com` / `password123`
 
 ## API Documentation
 
@@ -120,7 +121,7 @@ Once the backend is running, visit:
 Key tables:
 - `users` - User accounts
 - `transactions` - Buy/Sell/Deposit/Withdrawal records
-- `stock_holdings` - Current stock positions per portfolio
+- `stock_holdings` - Current stock positions per user
 - `watchlists` - Stocks users are watching
 
 ## Development Roadmap
@@ -128,28 +129,30 @@ Key tables:
 ### Phase 1: Core Functionality
 - [X] Project setup and structure
 - [X] User authentication (register, login, JWT)
-- [X] Portfolio CRUD operations
 - [X] Transaction management (buy/sell/deposit/withdrawal)
 - [X] Basic portfolio analytics
 
 ### Phase 2: Real-time Features
 - [X] Stock search integration with external API
-- [X] WebSocket implementation for live prices
-- [X] Real-time portfolio value updates
-- [ ] Watchlist with price tracking
+- [X] Portfolio valued at current prices on page load
+- [X] Watchlist with target prices
+- [ ] WebSocket streaming of live prices
+- [ ] Alerts when a target price is reached
 
 ### Phase 3: Analytics & Visualization
-- [ ] Portfolio performance charts (Recharts)
+- [X] Stock price history charts (Recharts)
+- [ ] Portfolio performance charts
 - [ ] Historical performance tracking
 - [ ] Portfolio metrics (Sharpe ratio, returns, etc.)
 - [ ] Transaction history with filters
 
 ### Phase 4: Polish & Deploy
-- [ ] Comprehensive testing (pytest, React Testing Library)
-- [ ] Error handling and validation
+- [X] Backend tests (pytest)
+- [ ] Frontend tests (React Testing Library)
 - [ ] Loading states and UX improvements
-- [ ] Deployment (Railway, Render, or AWS)
-- [ ] CI/CD pipeline
+- [X] AWS infrastructure (Terraform)
+- [X] CI (lint, tests, build)
+- [ ] Automatic deploys on merge
 
 
 ## Contributing
