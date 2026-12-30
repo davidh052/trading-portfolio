@@ -39,7 +39,7 @@ function Transactions() {
       await transactionsAPI.delete(transactionId);
       fetchTransactions();
     } catch (err) {
-      alert('Failed to delete transaction');
+      alert(err.response?.data?.detail || 'Failed to delete transaction');
       console.error('Error deleting transaction:', err);
     }
   };
@@ -210,7 +210,9 @@ function TransactionModal({ onClose, onSuccess }) {
       await transactionsAPI.create(payload);
       onSuccess();
     } catch (err) {
-      setError(err.response?.data?.detail || 'Failed to create transaction');
+      // Validation errors (422) send a list, which React can't render as text
+      const detail = err.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : 'Failed to create transaction');
     } finally {
       setLoading(false);
     }
